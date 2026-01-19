@@ -9,12 +9,16 @@ Supports batch processing, speaker diarization, and multiple media formats.
 
 import argparse
 import gc
+import json
 import logging
 import os
 import sys
 import traceback
 import warnings
 from typing import List, Optional, Tuple, Set, Union, Dict, Any
+
+# Force unbuffered output for real-time progress display
+os.environ["PYTHONUNBUFFERED"] = "1"
 
 from dotenv import load_dotenv
 
@@ -78,7 +82,7 @@ class Transcriber:
 
     def __init__(self, model_size: str, device: str, language: Optional[str] = None):
         """
-        Initialize the Transcriber.
+        Initialize the Transcriber. 
 
         Args:
             model_size (str): Name of the Whisper model to use.
@@ -122,10 +126,13 @@ class Transcriber:
         if not self.model:
             self.load_model()
 
-        print(f"Loading audio: {os.path.basename(audio_path)}...")
+        print(f"Loading audio: {os.path.basename(audio_path)}...", flush=True)
         audio = whisperx.load_audio(audio_path)
-
-        print(f"Transcribing...")
+        
+        # Calculate audio duration for progress display
+        audio_duration = len(audio) / 16000  # whisperx uses 16kHz sample rate
+        print(f"Transcribing {audio_duration:.1f}s of audio...", flush=True)
+        
         try:
             result = self.model.transcribe(
                 audio, 
@@ -134,7 +141,7 @@ class Transcriber:
                 print_progress=True
             )
         except TypeError:
-            print("Warning: print_progress=True failed, trying default.")
+            print("Warning: print_progress=True failed, trying default.", flush=True)
             result = self.model.transcribe(
                 audio, 
                 batch_size=DEFAULT_BATCH_SIZE, 
@@ -197,7 +204,7 @@ class Transcriber:
         Returns:
             dict: The result with speaker labels assigned.
         """
-        print("Starting speaker diarization...")
+        print("Starting speaker diarization...", flush=True)
         try:
             # We import here to avoid loading the pipeline if not needed
             from whisperx.diarize import DiarizationPipeline
@@ -207,7 +214,7 @@ class Transcriber:
             diarize_segments = diarize_model(audio)
             
             result = whisperx.assign_word_speakers(diarize_segments, result)
-            print("Diarization complete.")
+            print("Diarization complete.", flush=True)
             return result
         except Exception as e:
             print(f"Diarization failed: {e}")
@@ -297,6 +304,16 @@ def parse_args() -> argparse.Namespace:
         help="Enable speaker diarization (requires HF_TOKEN environment variable)"
     )
     parser.add_argument(
+        "--diarize-only",
+        action="store_true",
+        help="Only run diarization on existing transcription (requires .json result file from previous run)"
+    )
+    parser.add_argument(
+        "--reformat",
+        action="store_true",
+        help="Just regenerate .txt output from existing .json (no transcription or diarization)"
+    )
+    parser.add_argument(
         "--model", 
         default=DEFAULT_MODEL, 
         help=f"Whisper model size/name (default: {DEFAULT_MODEL})"
@@ -342,45 +359,97 @@ def main():
     transcriber = Transcriber(model_size=args.model, device=device, language=language)
 
     # Load model once if not diarizing (heuristic optimization)
-    if not args.diarize:
+    # Skip model loading entirely for --diarize-only or --reformat mode
+    if not args.diarize and not args.diarize_only and not args.reformat:
         transcriber.load_model()
 
     for i, media_file in enumerate(files):
         print(f"\n--- Processing file {i+1}/{len(files)}: '{media_file}' ---")
+        base_name = os.path.splitext(media_file)[0]
+        json_file = f"{base_name}.json"
 
         try:
-            # 1. Transcribe
-            # If diarizing, ensuring clean slate might be safer for VRAM
-            if args.diarize:
-                # Re-init/ensure loaded
-                if not transcriber.model:
-                     transcriber.load_model()
+            # Handle --reformat mode (just regenerate .txt from existing .json)
+            if args.reformat:
+                if not os.path.exists(json_file):
+                    print(f"❌ Error: No existing transcription found at '{json_file}'")
+                    print("   Run transcription first without --reformat")
+                    continue
+                
+                print(f"Loading existing transcription from '{json_file}'...")
+                with open(json_file, "r", encoding="utf-8") as f:
+                    result = json.load(f)
+                
+                # Check if result has speaker info
+                has_speakers = any("speaker" in seg for seg in result.get("segments", []))
+                
+                # Save Output with new formatting options
+                txt_content = format_output(
+                    result, 
+                    include_speakers=has_speakers, 
+                    include_timestamps=args.timestamps
+                )
+                
+                output_file = f"{base_name}.txt"
+                with open(output_file, "w", encoding="utf-8") as f:
+                    f.write(txt_content)
+                print(f"✅ Success! Reformatted output saved to '{output_file}'")
+                continue
             
-            result = transcriber.transcribe(media_file)
-
-            # 2. Align
-            result = transcriber.align(result, media_file)
-
-            # 3. Diarize (Optional)
-            if args.diarize:
-                # Aggressive cleanup before diarization to save VRAM
-                # We delete the whisper model before loading the pyannote pipeline
-                transcriber.cleanup()
+            # Handle --diarize-only mode
+            if args.diarize_only:
+                if not os.path.exists(json_file):
+                    print(f"❌ Error: No existing transcription found at '{json_file}'")
+                    print("   Run transcription first without --diarize-only")
+                    continue
+                
+                print(f"Loading existing transcription from '{json_file}'...")
+                with open(json_file, "r", encoding="utf-8") as f:
+                    result = json.load(f)
                 
                 hf_token = os.environ.get("HF_TOKEN")
                 if not hf_token:
-                    print("Warning: HF_TOKEN not set. Skipping diarization.")
-                else:
-                    result = transcriber.diarize(result, media_file, hf_token)
+                    print("❌ Error: HF_TOKEN not set. Required for diarization.")
+                    continue
+                
+                result = transcriber.diarize(result, media_file, hf_token)
+            else:
+                # 1. Transcribe
+                # If diarizing, ensuring clean slate might be safer for VRAM
+                if args.diarize:
+                    # Re-init/ensure loaded
+                    if not transcriber.model:
+                         transcriber.load_model()
+                
+                result = transcriber.transcribe(media_file)
+
+                # 2. Align
+                result = transcriber.align(result, media_file)
+                
+                # Save intermediate result as JSON for potential --diarize-only later
+                with open(json_file, "w", encoding="utf-8") as f:
+                    json.dump(result, f, ensure_ascii=False, indent=2)
+                print(f"Intermediate result saved to '{json_file}'")
+
+                # 3. Diarize (Optional)
+                if args.diarize:
+                    # Aggressive cleanup before diarization to save VRAM
+                    # We delete the whisper model before loading the pyannote pipeline
+                    transcriber.cleanup()
+                    
+                    hf_token = os.environ.get("HF_TOKEN")
+                    if not hf_token:
+                        print("Warning: HF_TOKEN not set. Skipping diarization.")
+                    else:
+                        result = transcriber.diarize(result, media_file, hf_token)
 
             # 4. Save Output
             txt_content = format_output(
                 result, 
-                include_speakers=args.diarize, 
+                include_speakers=args.diarize or args.diarize_only, 
                 include_timestamps=args.timestamps
             )
             
-            base_name = os.path.splitext(media_file)[0]
             output_file = f"{base_name}.txt"
             
             with open(output_file, "w", encoding="utf-8") as f:
